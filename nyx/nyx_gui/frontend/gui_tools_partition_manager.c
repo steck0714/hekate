@@ -85,10 +85,12 @@ typedef struct _partition_ctxt_t
 	lv_obj_t *bar_emu;
 	lv_obj_t *bar_l4t;
 	lv_obj_t *bar_and;
+	lv_obj_t *bar_win;
 
 	lv_obj_t *sep_emu;
 	lv_obj_t *sep_l4t;
 	lv_obj_t *sep_and;
+	lv_obj_t *sep_win;
 
 	lv_obj_t *slider_bar_hos;
 
@@ -343,7 +345,7 @@ static int _woa_sd_write(void *ctx, u32 lba, u32 cnt, const void *buf)
 }
 
 // Creates the Windows on ARM partitions: ESP (FAT32) + NTFS. NTFS is left empty for Windows Setup to format.
-static void _create_woa_partitions(gpt_t *gpt, u8 *gpt_idx, u32 *curr_part_lba, bool last_on_disk)
+static int _create_woa_partitions(gpt_t *gpt, u8 *gpt_idx, u32 *curr_part_lba, bool last_on_disk)
 {
 	// C12A7328-F81F-11D2-BA4B-00A0C93EC93B (EFI System Partition).
 	static const u8 esp_part_guid[] = { 0x28, 0x73, 0x2A, 0xC1,  0x1F, 0xF8,  0xD2, 0x11,  0xBA, 0x4B,  0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B };
@@ -359,19 +361,21 @@ static void _create_woa_partitions(gpt_t *gpt, u8 *gpt_idx, u32 *curr_part_lba, 
 	u32 esp_lba = *curr_part_lba;
 	_create_gpt_partition_typed(gpt, gpt_idx, curr_part_lba, esp_sct, "WOA_ESP", 14, esp_part_guid);
 
-	// Format ESP as FAT32. Scratch buffer is 64KB.
-	u8 *zbuf = malloc(0x10000);
+	// Format ESP as FAT32. The DMA buffer is DMA-safe and needs no allocation. The first 64KB are used as scratch.
 	u32 vol_id;
 	se_rng_pseudo((u8 *)&vol_id, sizeof(vol_id));
-	woa_fat32_format(_woa_sd_write, part_info.storage, esp_lba, esp_sct, vol_id, zbuf, 0x10000 / 512);
-	free(zbuf);
+	int res = woa_fat32_format(_woa_sd_write, part_info.storage, esp_lba, esp_sct, vol_id,
+		(u8 *)SDMMC_ALT_DMA_BUFFER, 0x10000 / 512);
 
 	// NTFS. Left raw. Windows Setup formats it.
 	_create_gpt_partition_typed(gpt, gpt_idx, curr_part_lba, ntfs_sct, "WOA_NTFS", 16, ntfs_part_guid);
+
+	return res;
 }
 
-static void _sd_prepare_and_flash_mbr_gpt()
+static int _sd_prepare_and_flash_mbr_gpt()
 {
+	int res = 0;
 	mbr_t mbr;
 	u8 random_number[SE_RNG_BLOCK_SIZE];
 
@@ -538,7 +542,7 @@ static void _sd_prepare_and_flash_mbr_gpt()
 
 		// Windows on ARM partitions: ESP + NTFS. Placed after Android and before emuMMC.
 		if (part_info.win_size)
-			_create_woa_partitions(gpt, &gpt_idx, &curr_part_lba, !part_info.emu_size);
+			res = _create_woa_partitions(gpt, &gpt_idx, &curr_part_lba, !part_info.emu_size);
 
 		// Handle emuMMC partitions manually.
 		if (part_info.emu_size)
@@ -598,6 +602,8 @@ static void _sd_prepare_and_flash_mbr_gpt()
 
 	// Write MBR.
 	sdmmc_storage_write(&sd_storage, 0, 1, &mbr);
+
+	return res;
 }
 
 static int _emmc_prepare_and_flash_mbr_gpt()
@@ -1854,7 +1860,7 @@ mkfs_no_error:
 	manual_system_maintenance(true);
 
 	// Prepare MBR and GPT header and partition entries and flash them.
-	_sd_prepare_and_flash_mbr_gpt();
+	int part_res = _sd_prepare_and_flash_mbr_gpt();
 
 	// Enable/Disable buttons depending on partition layout.
 	if (part_info.l4t_size)
@@ -1881,7 +1887,11 @@ mkfs_no_error:
 	}
 
 	sd_unmount();
-	lv_label_set_text(lbl_status, "#00DDFF Status:# Done!");
+	if (!part_res)
+		lv_label_set_text(lbl_status, "#00DDFF Status:# Done!");
+	else
+		lv_label_set_text(lbl_status, "#FFDD00 Warning:# Failed to format the Windows ESP (FAT32)!\n"
+			"The partition table was written. Format the ESP manually.");
 	manual_system_maintenance(true);
 
 	// Set buttons depending on what user chose to create.
@@ -2268,17 +2278,20 @@ static void _update_partition_bar()
 	u32 bar_emu_size = lv_obj_get_width(h1) * (part_info.emu_size >> 10) / total_size;
 	u32 bar_l4t_size = lv_obj_get_width(h1) * (part_info.l4t_size >> 10) / total_size;
 	u32 bar_and_size = lv_obj_get_width(h1) * (part_info.and_size >> 10) / total_size;
+	u32 bar_win_size = lv_obj_get_width(h1) * (part_info.win_size >> 10) / total_size;
 
 	// Update bar widths.
 	lv_obj_set_width(part_info.bar_hos, bar_hos_size);
 	lv_obj_set_width(part_info.bar_emu, bar_emu_size);
 	lv_obj_set_width(part_info.bar_l4t, bar_l4t_size);
 	lv_obj_set_width(part_info.bar_and, bar_and_size);
+	lv_obj_set_width(part_info.bar_win, bar_win_size);
 
 	// Re-align bars.
 	lv_obj_realign(part_info.bar_emu);
 	lv_obj_realign(part_info.bar_l4t);
 	lv_obj_realign(part_info.bar_and);
+	lv_obj_realign(part_info.bar_win);
 
 	// Set emuMMC blending separator sizes and realign.
 	lv_obj_set_width(part_info.sep_emu, bar_emu_size ? 8 : 0);
@@ -2292,11 +2305,16 @@ static void _update_partition_bar()
 	lv_obj_set_width(part_info.sep_and, bar_and_size ? 8 : 0);
 	lv_obj_realign(part_info.sep_and);
 
+	// Set Windows blending separator sizes and realign.
+	lv_obj_set_width(part_info.sep_win, bar_win_size ? 8 : 0);
+	lv_obj_realign(part_info.sep_win);
+
 	// Re-align size labels.
 	lv_obj_realign(part_info.lbl_hos);
 	lv_obj_realign(part_info.lbl_emu);
 	lv_obj_realign(part_info.lbl_l4t);
 	lv_obj_realign(part_info.lbl_and);
+	lv_obj_realign(part_info.lbl_win);
 	lv_obj_align(part_info.cont_lbl, part_info.bar_hos, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI * 11 - LV_DPI / 2, LV_DPI * 9 / 23);
 }
 
@@ -3088,7 +3106,7 @@ lv_res_t create_window_partition_manager(bool emmc)
 	static lv_style_t bar_hos_ind, bar_emu_ind, bar_l4t_ind, bar_and_ind;
 	static lv_style_t bar_emu_btn, bar_l4t_btn, bar_and_btn;
 	static lv_style_t bar_win_bg, bar_win_ind, bar_win_btn;
-	static lv_style_t sep_emu_bg, sep_l4t_bg, sep_and_bg;
+	static lv_style_t sep_emu_bg, sep_l4t_bg, sep_and_bg, sep_win_bg;
 
 	// Set HOS bar styles.
 	lv_style_copy(&bar_hos_bg, lv_theme_get_current()->bar.bg);
@@ -3151,6 +3169,9 @@ lv_res_t create_window_partition_manager(bool emmc)
 	lv_style_copy(&sep_and_bg, &sep_emu_bg);
 	sep_and_bg.body.main_color = LV_COLOR_HEX(0xFF8000);
 	sep_and_bg.body.grad_color = sep_and_bg.body.main_color;
+	lv_style_copy(&sep_win_bg, &sep_emu_bg);
+	sep_win_bg.body.main_color = LV_COLOR_HEX(0xB388FF);
+	sep_win_bg.body.grad_color = sep_win_bg.body.main_color;
 
 	lv_obj_t *sep = lv_label_create(win, NULL);
 	lv_label_set_static_text(sep, "");
@@ -3264,6 +3285,13 @@ lv_res_t create_window_partition_manager(bool emmc)
 	lv_obj_align(bar_and, bar_l4t, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
 	part_info.bar_and = bar_and;
 
+	// Windows on ARM partition block.
+	lv_obj_t *bar_win = lv_bar_create(h1, bar_hos);
+	lv_obj_set_size(bar_win, 0, LV_DPI / 2);
+	lv_bar_set_style(bar_win, LV_BAR_STYLE_INDIC, &bar_win_ind);
+	lv_obj_align(bar_win, bar_and, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
+	part_info.bar_win = bar_win;
+
 	// HOS partition block.
 	lv_obj_t *sep_emu = lv_cont_create(h1, NULL);
 	lv_cont_set_fit(sep_emu, false, false);
@@ -3282,6 +3310,11 @@ lv_res_t create_window_partition_manager(bool emmc)
 	lv_obj_set_style(sep_and, &sep_and_bg);
 	lv_obj_align(sep_and, bar_l4t, LV_ALIGN_OUT_RIGHT_MID, -4, 0);
 	part_info.sep_and = sep_and;
+
+	lv_obj_t *sep_win = lv_cont_create(h1, sep_emu);
+	lv_obj_set_style(sep_win, &sep_win_bg);
+	lv_obj_align(sep_win, bar_and, LV_ALIGN_OUT_RIGHT_MID, -4, 0);
+	part_info.sep_win = sep_win;
 
 	// Create slider type labels.
 	lv_obj_t *cont_lbl_hos = lv_cont_create(h1, NULL);

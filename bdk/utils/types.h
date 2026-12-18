@@ -19,6 +19,7 @@
 #define _TYPES_H_
 
 #include <assert.h>
+#include <stdint.h> // uintptr_t/intN_t users rely on this. Not all toolchains pull it in via assert.h.
 
 /* Types */
 typedef signed char s8;
