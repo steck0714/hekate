@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2018-2026 CTCaer
+ * Copyright (c) 2026 souldbminerr
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms and conditions of the GNU General Public License,
@@ -37,6 +38,26 @@ extern lv_res_t launch_payload(lv_obj_t *list);
 
 static bool disp_init_done = false;
 static bool do_auto_reload = false;
+
+static volatile u32 _fps_frames = 0;
+
+#define FPS_TEST_LANES 3
+#define FPS_TEST_BALL_SZ 64
+#define FPS_TEST_SPEED 300 // px/s.
+
+typedef struct _fps_test_ctx_t
+{
+	lv_obj_t  *balls[FPS_TEST_LANES];
+	lv_task_t *task;
+	u32 master_frame;
+	u32 frames[FPS_TEST_LANES];
+	s32 range;
+	u32 panel_hz;
+} fps_test_ctx_t;
+
+static fps_test_ctx_t fps_test;
+static u32 _get_panel_refresh_hz(u32 *pclk_mhz, u32 *ht_out, u32 *vt_out);
+static const u32 _fps_test_rates[FPS_TEST_LANES] = { 30, 60, 90 };
 
 lv_style_t hint_small_style;
 lv_style_t hint_small_style_white;
@@ -315,8 +336,13 @@ static void _disp_fb_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const
 	gfx_set_rect_pitch((u32 *)NYX_FB2_ADDRESS, (u32 *)color_p, 1280, x1, y1, x2, y2);
 
 	// Rotate and copy to visible framebuffer.
-	if (disp_init_done)
+	// During the FPS test the test task composes once per panel frame instead,
+	// as LVGL flushes (and would compose) once per invalidated area.
+	if (disp_init_done && !fps_test.task)
+	{
 		vic_compose();
+		_fps_frames++;
+	}
 
 	// Check if display init was done. If it's the first big draw, init.
 	if (!disp_init_done && ((x2 - x1 + 1) > 600))
@@ -1294,6 +1320,7 @@ static void _create_tab_about(lv_theme_t * th, lv_obj_t * parent)
 	lv_label_set_static_text(lbl_credits,
 		"#C7EA46 hekate# (c) 2018,      #C7EA46 naehrwert#, #C7EA46 st4rk#\n"
 		"       (c) 2018-2026, #C7EA46 CTCaer#\n"
+		"       (c) 2026, #C7EA46 souldbminerr#\n"
 		"\n"
 		"#C7EA46 Nyx#    (c) 2019-2026, #C7EA46 CTCaer#\n"
 		"\n"
@@ -1426,6 +1453,26 @@ static void _update_status_bar(void *params)
 
 	lv_label_set_text(status_bar.battery_more, label);
 	lv_obj_realign(status_bar.battery_more);
+}
+
+static void _update_fps(void *params)
+{
+	static u32 fps_last_ms = 0;
+
+	u32 now_ms  = get_tmr_ms();
+	u32 elapsed = now_ms - fps_last_ms;
+
+	if (fps_last_ms && elapsed)
+	{
+		char label[16];
+		u32 fps = (_fps_frames * 1000 + elapsed / 2) / elapsed;
+		s_printf(label, SYMBOL_DOT" %2d FPS", fps);
+		lv_label_set_text(status_bar.fps, label);
+		lv_obj_realign(status_bar.fps);
+	}
+
+	fps_last_ms = now_ms;
+	_fps_frames = 0;
 }
 
 static lv_res_t _create_mbox_payloads(lv_obj_t *btn)
@@ -1999,6 +2046,196 @@ failed_sd_mount:
 	return LV_RES_OK;
 }
 
+static void _fps_test_task(void *params)
+{
+	if (!(DISPLAY_A(DC_CMD_INT_STATUS) & DC_CMD_INT_FRAME_END_INT))
+		return;
+	DISPLAY_A(DC_CMD_INT_STATUS) = DC_CMD_INT_FRAME_END_INT;
+
+	vic_compose();
+	_fps_frames++;
+
+	u32 master = ++fps_test.master_frame;
+
+	for (u32 i = 0; i < FPS_TEST_LANES; i++) {
+		u32 frame = master * _fps_test_rates[i] / fps_test.panel_hz;
+		if (frame == fps_test.frames[i])
+			continue;
+		fps_test.frames[i] = frame;
+
+		s32 pos = (s32)(frame * FPS_TEST_SPEED / _fps_test_rates[i]) % (2 * fps_test.range);
+		if (pos > fps_test.range)
+			pos = 2 * fps_test.range - pos;
+		lv_obj_set_x(fps_test.balls[i], pos);
+	}
+
+	lv_refr_now();
+}
+
+static lv_res_t _fps_test_close_action(lv_obj_t *btn)
+{
+	display_disable_interrupt(DC_CMD_INT_FRAME_END_INT);
+
+	lv_task_del(fps_test.task);
+	fps_test.task = NULL;
+
+	return nyx_win_close_action(btn);
+}
+
+static lv_res_t _create_window_fps_test(lv_obj_t *btn)
+{
+	static const u32 lane_colors[FPS_TEST_LANES] = { 0xFF5555, 0xFFDD00, 0x96FF00 };
+	static lv_style_t ball_styles[FPS_TEST_LANES];
+
+	if (fps_test.task)
+		return LV_RES_OK;
+
+	lv_obj_t *win = nyx_create_standard_window(SYMBOL_DOT" Moving Ball FPS Test", _fps_test_close_action);
+
+	lv_obj_t *cont = lv_cont_create(win, NULL);
+	lv_cont_set_style(cont, &lv_style_transp);
+	lv_cont_set_fit(cont, false, false);
+	lv_obj_set_size(cont, LV_HOR_RES - LV_DPI / 2, LV_VER_RES - (LV_DPI * 11 / 7) - 5);
+
+	fps_test.range = lv_obj_get_width(cont) - FPS_TEST_BALL_SZ;
+	fps_test.master_frame = 0;
+
+	// Use the real panel refresh rate (60Hz or 90Hz). Fall back to 60Hz if it can't be read.
+	fps_test.panel_hz = _get_panel_refresh_hz(NULL, NULL, NULL);
+	if (fps_test.panel_hz < 30 || fps_test.panel_hz > 120)
+		fps_test.panel_hz = 60;
+
+	display_enable_interrupt(DC_CMD_INT_FRAME_END_INT);
+
+	u32 lane_height = lv_obj_get_height(cont) / FPS_TEST_LANES;
+
+	for (u32 i = 0; i < FPS_TEST_LANES; i++)
+	{
+		char lane_text[16];
+		lv_obj_t *lbl_lane = lv_label_create(cont, NULL);
+		lv_obj_set_style(lbl_lane, &hint_small_style_white);
+		s_printf(lane_text, "%d FPS", _fps_test_rates[i]);
+		lv_label_set_text(lbl_lane, lane_text);
+		lv_obj_set_pos(lbl_lane, 0, i * lane_height);
+
+		lv_style_copy(&ball_styles[i], &lv_style_plain_color);
+		ball_styles[i].body.radius = LV_RADIUS_CIRCLE;
+		ball_styles[i].body.main_color = LV_COLOR_HEX(lane_colors[i]);
+		ball_styles[i].body.grad_color = ball_styles[i].body.main_color;
+
+		lv_obj_t *ball = lv_obj_create(cont, NULL);
+		lv_obj_set_style(ball, &ball_styles[i]);
+		lv_obj_set_size(ball, FPS_TEST_BALL_SZ, FPS_TEST_BALL_SZ);
+		lv_obj_set_pos(ball, 0, i * lane_height + (lane_height - FPS_TEST_BALL_SZ) / 2);
+
+		fps_test.balls[i] = ball;
+		fps_test.frames[i] = 0;
+	}
+
+	fps_test.task = lv_task_create(_fps_test_task, 1, LV_TASK_PRIO_HIGHEST, NULL);
+
+	return LV_RES_OK;
+}
+
+static lv_obj_t *debug_lbl = NULL;
+
+// Calculates the current panel refresh rate from the PLLD and display controller registers.
+static u32 _get_panel_refresh_hz(u32 *pclk_mhz, u32 *ht_out, u32 *vt_out)
+{
+	u32 base = CLOCK(CLK_RST_CONTROLLER_PLLD_BASE);
+	u32 misc = CLOCK(CLK_RST_CONTROLLER_PLLD_MISC);
+	u32 divm = base & 0xFF; if (!divm) divm = 1;
+	u32 divn = (base >> 11) & 0xFF;
+	u32 divp = (base >> 20) & 0x7;
+	s32 sdm  = (s32)(s16)(misc & 0xFFFF); // signed PLLD_SDM_DIN
+
+	u64 n8192    = (u64)divn * 8192 + 4096 + sdm;
+	u64 vco_khz  = 38400ull * n8192 / 8192 / divm;
+	u64 pclk_khz = (vco_khz >> (divp + 1)) / 3; // hekate uses SHIFT_CLK_DIVIDER = div3.
+
+	u32 act = DISPLAY_A(DC_DISP_ACTIVE);
+	u32 syn = DISPLAY_A(DC_DISP_SYNC_WIDTH);
+	u32 bpo = DISPLAY_A(DC_DISP_BACK_PORCH);
+	u32 fpo = DISPLAY_A(DC_DISP_FRONT_PORCH);
+	u32 ht  = (act & 0xFFFF) + (syn & 0xFFFF) + (bpo & 0xFFFF) + (fpo & 0xFFFF);
+	u32 vt  = ((act >> 16) & 0xFFFF) + ((syn >> 16) & 0xFFFF) + ((bpo >> 16) & 0xFFFF) + ((fpo >> 16) & 0xFFFF);
+
+	if (pclk_mhz)
+		*pclk_mhz = (u32)(pclk_khz / 1000);
+	if (ht_out)
+		*ht_out = ht;
+	if (vt_out)
+		*vt_out = vt;
+
+	return (ht && vt) ? (u32)(pclk_khz * 1000 / ((u64)ht * vt)) : 0;
+}
+
+static void _update_debug_info(void *p)
+{
+	(void)p;
+	if (!debug_lbl)
+		return;
+
+	u32 base = CLOCK(CLK_RST_CONTROLLER_PLLD_BASE);
+	u32 misc = CLOCK(CLK_RST_CONTROLLER_PLLD_MISC);
+	u32 divm = base & 0xFF; if (!divm) divm = 1;
+	u32 divn = (base >> 11) & 0xFF;
+	u32 divp = (base >> 20) & 0x7;
+	u32 en   = (base >> 30) & 1;
+	s32 sdm  = (s32)(s16)(misc & 0xFFFF); // signed PLLD_SDM_DIN
+
+	u64 n8192    = (u64)divn * 8192 + 4096 + sdm;
+	u64 vco_khz  = 38400ull * n8192 / 8192 / divm;
+	u64 bclk_khz = vco_khz >> (divp + 1);
+	u64 pclk_khz = bclk_khz / 3; // hekate uses SHIFT_CLK_DIVIDER = div3
+
+	u32 pclk_mhz, ht, vt;
+	u32 refr = _get_panel_refresh_hz(&pclk_mhz, &ht, &vt);
+
+	char buf[512];
+	s_printf(buf,
+		"#00DDFF PLL-D / DSI clock#\n"
+		"PLLD_BASE 0x%08X  PLLD_MISC 0x%08X\n"
+		"DIVN %d   DIVP %d   DIVM %d   EN %d   SDM %d\n"
+		"VCO  %d MHz\n"
+		"BCLK %d MHz  (DSI-BCLK / PLLD_OUT0)\n"
+		"PCLK %d MHz  (BCLK / 3)\n\n"
+		"#00DDFF DC raster#\n"
+		"DISP_CLOCK_CTRL 0x%08X\n"
+		"Htotal %d   Vtotal %d\n"
+		"Refresh (from regs) %d Hz\n\n"
+		"#00DDFF Panel#\n"
+		"Panel ID 0x%04X\n\n"
+		"#888888 60Hz: DIVN 24, DIVP 1 / 90Hz: DIVN 18, DIVP 0#",
+		base, misc, divn, divp, divm, en, sdm,
+		(u32)(vco_khz / 1000), (u32)(bclk_khz / 1000), (u32)(pclk_khz / 1000),
+		DISPLAY_A(DC_DISP_DISP_CLOCK_CONTROL), ht, vt, refr,
+		display_get_decoded_panel_id());
+
+	lv_label_set_text(debug_lbl, buf);
+}
+
+static void _create_tab_debug(lv_theme_t *th, lv_obj_t *parent)
+{
+	(void)th;
+	lv_obj_t *lbl = lv_label_create(parent, NULL);
+	lv_label_set_recolor(lbl, true);
+	lv_obj_set_style(lbl, &monospace_text);
+	lv_obj_set_pos(lbl, LV_DPI / 2, LV_DPI / 3);
+	debug_lbl = lbl;
+
+	// FPS test button.
+	lv_obj_t *btn_fps_test = lv_btn_create(parent, NULL);
+	lv_obj_t *lbl_fps_test = lv_label_create(btn_fps_test, NULL);
+	lv_label_set_static_text(lbl_fps_test, SYMBOL_DOT" FPS Test");
+	lv_obj_set_size(btn_fps_test, LV_DPI * 17 / 8, LV_DPI / 2);
+	lv_obj_align(btn_fps_test, lbl, LV_ALIGN_OUT_RIGHT_TOP, LV_DPI, 0);
+	lv_btn_set_action(btn_fps_test, LV_BTN_ACTION_CLICK, _create_window_fps_test);
+
+	_update_debug_info(NULL);
+	lv_task_create(_update_debug_info, 500, LV_TASK_PRIO_LOW, NULL);
+}
+
 static void _create_tab_home(lv_theme_t *th, lv_obj_t *parent)
 {
 	lv_page_set_scrl_layout(parent, LV_LAYOUT_OFF);
@@ -2188,7 +2425,7 @@ static void _create_status_bar(lv_theme_t * th)
 	lv_label_set_text(lbl_left, SYMBOL_CLOCK" ");
 	lv_obj_align(lbl_left, NULL, LV_ALIGN_IN_LEFT_MID, LV_DPI * 6 / 11, 0);
 
-	// Time, temperature.
+	// Time, temperature, FPS.
 	lv_obj_t *lbl_time_temp = lv_label_create(status_bar_bg, NULL);
 	lv_label_set_text(lbl_time_temp, "00:00 "SYMBOL_DOT" "SYMBOL_TEMPERATURE" 00.0");
 	lv_obj_align(lbl_time_temp, lbl_left, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
@@ -2203,6 +2440,11 @@ static void _create_status_bar(lv_theme_t * th)
 	lv_label_set_text(lbl_degrees, "C");
 	lv_obj_align(lbl_degrees, lbl_left, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 50, LV_DPI / 14);
 	status_bar.temp_degrees = lbl_degrees;
+
+	lv_obj_t *lbl_fps = lv_label_create(status_bar_bg, NULL);
+	lv_label_set_text(lbl_fps, SYMBOL_DOT" 1 FPS");
+	lv_obj_align(lbl_fps, lbl_degrees, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 8, 0);
+	status_bar.fps = lbl_fps;
 
 	// Middle button.
 	//! TODO: Utilize it for more.
@@ -2427,11 +2669,14 @@ static void _nyx_main_menu(lv_theme_t * th)
 
 	lv_obj_t *tab_options = lv_tabview_add_tab(tv, SYMBOL_SETTINGS" Options");
 
+	lv_obj_t *tab_debug = lv_tabview_add_tab(tv, SYMBOL_LIST" Debug");
+
 	_create_tab_about(th, tab_about);
 	_create_tab_home(th, tab_home);
 	create_tab_tools(th, tab_tools);
 	create_tab_info(th, tab_info);
 	create_tab_options(th, tab_options);
+	_create_tab_debug(th, tab_debug);
 
 	lv_tabview_set_tab_act(tv, 1, false);
 
@@ -2444,6 +2689,8 @@ static void _nyx_main_menu(lv_theme_t * th)
 
 	system_tasks.task.status_bar = lv_task_create(_update_status_bar, 5000, LV_TASK_PRIO_LOW, NULL);
 	lv_task_ready(system_tasks.task.status_bar);
+
+	lv_task_create(_update_fps, 1000, LV_TASK_PRIO_LOW, NULL);
 
 	lv_task_create(_check_sd_card_removed, 2000, LV_TASK_PRIO_LOWEST, NULL);
 

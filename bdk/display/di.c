@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2018 naehrwert
  * Copyright (c) 2018-2025 CTCaer
+ * Copyright (c) 2026 souldbminerr
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms and conditions of the GNU General Public License,
@@ -28,11 +29,28 @@
 #include <soc/pmc.h>
 #include <soc/timer.h>
 #include <soc/t210.h>
+#include <utils/btn.h>
 #include <utils/util.h>
 
 #include "di.inl"
 
+// 90Hz display mode. Set to 0 to disable for a given hardware.
+#define HZ90_ENABLE_ICOSA 1 // Icosa/Erista (T210) LCDs.
+#define HZ90_ENABLE_AULA  1 // Aula (OLED).
+
+// 1: 60Hz by default. 90Hz only when HZ90_TOGGLE_BTN is held while the payload starts.
+//    Fail-safe: reboot into RCM and inject again without holding the button.
+//    With AutoRCM the console returns to RCM on every reboot, so no jig is needed to recover.
+//    Without AutoRCM, manual RCM entry uses VOL+, so release VOL+ before injecting if you want 60Hz.
+// 0: 90Hz always on for the hardware enabled above.
+#define HZ90_REQUIRE_VOL_UP 1
+
+// Button that selects 90Hz. BTN_VOL_UP (default) or BTN_VOL_DOWN.
+// Note: hekate itself uses VOL- at boot (0s bootwait skip), so VOL+ is the safer choice.
+#define HZ90_TOGGLE_BTN BTN_VOL_UP
+
 static bool _nx_aula      = false;
+static bool _hz90         = false;
 static u32  _panel_id     = 0;
 static u32  _panel_id_raw = 0;
 
@@ -362,6 +380,13 @@ void display_init()
 	// Get Chip ID.
 	bool tegra_t210 = hw_get_chip_id() == GP_HIDREV_MAJOR_T210;
 
+	// Select 90Hz mode. Lite and Mariko Icosa always stay at 60Hz.
+	_hz90 = (HZ90_ENABLE_ICOSA && tegra_t210) || (HZ90_ENABLE_AULA && _nx_aula);
+#if HZ90_REQUIRE_VOL_UP
+	if (!(btn_read_vol() & HZ90_TOGGLE_BTN))
+		_hz90 = false;
+#endif
+
 	// Enable DSI AVDD.
 	max7762x_regulator_set_voltage(REGULATOR_LDO0, 1200000);
 	max7762x_regulator_enable(REGULATOR_LDO0, true);
@@ -549,13 +574,26 @@ void display_init()
 	_display_dsi_send_cmd(MIPI_DSI_DCS_SHORT_WRITE, MIPI_DCS_SET_DISPLAY_ON, 20000);
 
 	// Switch to DSI HS mode.
-	// DIVM: 1, DIVN: 24, DIVP: 1. PLLD_OUT: 468.0 MHz, PLLD_OUT0 (DSI-BCLK): 234.0 MHz. (PCLK: 78 MHz)
-	clock_enable_plld(1, 24, false, tegra_t210);
+	// clock_enable_plld() args are (divp, divn). M is fixed to 1.
+	// 60 Hz: DIVN 24, DIVP 1. PLLD_OUT: 468.0 MHz, PLLD_OUT0 (DSI-BCLK): 234.0 MHz. (PCLK: 78 MHz)
+	// 90 Hz: DIVN 18, DIVP 0. PLLD_OUT: ~705 MHz,  PLLD_OUT0 (DSI-BCLK): ~353 MHz.  (PCLK: ~117.6 MHz)
+	if (_hz90)
+		clock_enable_plld(0, 18, false, tegra_t210);
+	else
+		clock_enable_plld(1, 24, false, tegra_t210);
 
 	// Set HS PHY timing and finalize DSI packet sequence configuration.
 	reg_write_array((vu32 *)DSI_BASE, _di_dsi_seq_pkt_video_non_burst_no_eot_config, ARRAY_SIZE(_di_dsi_seq_pkt_video_non_burst_no_eot_config));
 
-	// Set 1-by-1 pixel/clock and pixel clock to 234 / 3 = 78 MHz. For 60 Hz refresh rate.
+	// 90Hz: Scale HS PHY timings by x1.5 to match the faster DSI clock.
+	if (_hz90)
+	{
+		DSI(DSI_PHY_TIMING_0) = 0x090B0905; // Was 0x06070603.
+		DSI(DSI_PHY_TIMING_1) = 0x060F1508; // Was 0x040A0E05.
+		DSI(DSI_PHY_TIMING_2) = 0x000502AB; // Was 0x00030172. (TCLKZERO 0x72 -> 0xAB)
+	}
+
+	// Set 1-by-1 pixel/clock and pixel clock to BCLK / 3. 78 MHz for 60 Hz, ~117.6 MHz for 90 Hz refresh rate.
 	DISPLAY_A(DC_DISP_DISP_CLOCK_CONTROL) = PIXEL_CLK_DIVIDER_PCD1 | SHIFT_CLK_DIVIDER(4); // div3. Default: div4.
 
 	// Set DSI mode to HOST.
