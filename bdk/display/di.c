@@ -576,9 +576,10 @@ void display_init()
 	// Switch to DSI HS mode.
 	// clock_enable_plld() args are (divp, divn). M is fixed to 1.
 	// 60 Hz: DIVN 24, DIVP 1. PLLD_OUT: 468.0 MHz, PLLD_OUT0 (DSI-BCLK): 234.0 MHz. (PCLK: 78 MHz)
-	// 90 Hz: DIVN 18, DIVP 0. PLLD_OUT: ~705 MHz,  PLLD_OUT0 (DSI-BCLK): ~353 MHz.  (PCLK: ~117.6 MHz)
+	// 90 Hz: DIVN 36, DIVP 1. VCO: ~1397 MHz, PLLD_OUT: ~698 MHz, PLLD_OUT0 (DSI-BCLK): ~349 MHz. (PCLK: ~116.4 MHz, ~89.5 Hz)
+	//        DIVN 18 / DIVP 0 gives the same output (~705 MHz), but its VCO of ~705 MHz is below the PLLD VCO minimum (750 MHz).
 	if (_hz90)
-		clock_enable_plld(0, 18, false, tegra_t210);
+		clock_enable_plld(1, 36, false, tegra_t210);
 	else
 		clock_enable_plld(1, 24, false, tegra_t210);
 

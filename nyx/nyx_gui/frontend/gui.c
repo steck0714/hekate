@@ -2206,13 +2206,117 @@ static void _update_debug_info(void *p)
 		"Refresh (from regs) %d Hz\n\n"
 		"#00DDFF Panel#\n"
 		"Panel ID 0x%04X\n\n"
-		"#888888 60Hz: DIVN 24, DIVP 1 / 90Hz: DIVN 18, DIVP 0#",
+		"#888888 60Hz: DIVN 24, DIVP 1 / 90Hz: DIVN 36, DIVP 1#",
 		base, misc, divn, divp, divm, en, sdm,
 		(u32)(vco_khz / 1000), (u32)(bclk_khz / 1000), (u32)(pclk_khz / 1000),
 		DISPLAY_A(DC_DISP_DISP_CLOCK_CONTROL), ht, vt, refr,
 		display_get_decoded_panel_id());
 
 	lv_label_set_text(debug_lbl, buf);
+}
+
+// Dumps the display/clock debug values to sd:/bootloader/debug/displayYYYYMMDD_HHMMSS.txt.
+static lv_res_t _dump_debug_info_action(lv_obj_t *btn)
+{
+	(void)btn;
+
+	u32 base  = CLOCK(CLK_RST_CONTROLLER_PLLD_BASE);
+	u32 misc  = CLOCK(CLK_RST_CONTROLLER_PLLD_MISC);
+	u32 misc1 = CLOCK(CLK_RST_CONTROLLER_PLLD_MISC1);
+	u32 divm  = base & 0xFF; if (!divm) divm = 1;
+	u32 divn  = (base >> 11) & 0xFF;
+	u32 divp  = (base >> 20) & 0x7;
+	u32 en    = (base >> 30) & 1;
+	s32 sdm   = (s32)(s16)(misc & 0xFFFF); // signed PLLD_SDM_DIN
+
+	u64 n8192    = (u64)divn * 8192 + 4096 + sdm;
+	u64 vco_khz  = 38400ull * n8192 / 8192 / divm;
+	u64 bclk_khz = vco_khz >> (divp + 1);
+	u32 vco_mhz  = (u32)(vco_khz / 1000);
+
+	u32 pclk_mhz, ht, vt;
+	u32 refr = _get_panel_refresh_hz(&pclk_mhz, &ht, &vt);
+
+	rtc_time_t time;
+	max77620_rtc_get_time_adjusted(&time);
+
+	char *buf = malloc(2048);
+	s_printf(buf,
+		"hekate display debug dump\n"
+		"Date: %04d-%02d-%02d %02d:%02d:%02d\n"
+		"Chip: %s\n"
+		"Panel ID: 0x%04X\n\n"
+		"[PLLD]\n"
+		"PLLD_BASE  0x%08X\n"
+		"PLLD_MISC  0x%08X\n"
+		"PLLD_MISC1 0x%08X\n"
+		"DIVM %d  DIVN %d  DIVP %d  EN %d  SDM %d\n"
+		"VCO  %d MHz (PLLD VCO range 750-1500 MHz: %s)\n"
+		"BCLK %d MHz (DSI-BCLK / PLLD_OUT0)\n"
+		"PCLK %d MHz (BCLK / 3)\n\n"
+		"[DC]\n"
+		"DISP_CLOCK_CONTROL 0x%08X\n"
+		"DISP_ACTIVE        0x%08X\n"
+		"SYNC_WIDTH         0x%08X\n"
+		"BACK_PORCH         0x%08X\n"
+		"FRONT_PORCH        0x%08X\n"
+		"Htotal %d  Vtotal %d\n"
+		"Refresh %d Hz\n\n"
+		"[DSI]\n"
+		"CONTROL            0x%08X\n"
+		"HOST_CONTROL       0x%08X\n"
+		"POWER_CONTROL      0x%08X\n"
+		"PHY_TIMING_0       0x%08X\n"
+		"PHY_TIMING_1       0x%08X\n"
+		"PHY_TIMING_2       0x%08X\n"
+		"BTA_TIMING         0x%08X\n"
+		"VIDEO_MODE_CONTROL 0x%08X\n"
+		"PAD_CONTROL_0      0x%08X\n",
+		time.year, time.month, time.day, time.hour, time.min, time.sec,
+		hw_get_chip_id() == GP_HIDREV_MAJOR_T210 ? "T210 (Erista)" : "T210B01 (Mariko)",
+		display_get_decoded_panel_id(),
+		base, misc, misc1,
+		divm, divn, divp, en, sdm,
+		vco_mhz, (vco_mhz >= 750 && vco_mhz <= 1500) ? "in range" : "OUT OF RANGE",
+		(u32)(bclk_khz / 1000), pclk_mhz,
+		DISPLAY_A(DC_DISP_DISP_CLOCK_CONTROL), DISPLAY_A(DC_DISP_ACTIVE), DISPLAY_A(DC_DISP_SYNC_WIDTH),
+		DISPLAY_A(DC_DISP_BACK_PORCH), DISPLAY_A(DC_DISP_FRONT_PORCH),
+		ht, vt, refr,
+		DSI(DSI_CONTROL), DSI(DSI_HOST_CONTROL), DSI(DSI_POWER_CONTROL),
+		DSI(DSI_PHY_TIMING_0), DSI(DSI_PHY_TIMING_1), DSI(DSI_PHY_TIMING_2),
+		DSI(DSI_BTA_TIMING), DSI(DSI_VIDEO_MODE_CONTROL), DSI(DSI_PAD_CONTROL_0));
+
+	sd_mount();
+
+	char path[0x80];
+	strcpy(path, "bootloader");
+	f_mkdir(path);
+	strcat(path, "/debug");
+	f_mkdir(path);
+	s_printf(path + strlen(path), "/display%04d%02d%02d_%02d%02d%02d.txt",
+		time.year, time.month, time.day, time.hour, time.min, time.sec);
+
+	int res = sd_save_to_file(buf, strlen(buf), path);
+
+	sd_unmount();
+	free(buf);
+
+	// Notification box.
+	char msg[0xC0];
+	if (!res)
+		s_printf(msg, SYMBOL_SAVE"  #96FF00 Dump saved:#\n%s", path);
+	else
+		s_printf(msg, SYMBOL_WARNING"  #FFDD00 Dump failed!#");
+
+	lv_obj_t *mbox = lv_mbox_create(lv_layer_top(), NULL);
+	lv_mbox_set_recolor_text(mbox, true);
+	lv_mbox_set_text(mbox, msg);
+	lv_obj_set_width(mbox, LV_DPI * 6);
+	lv_obj_set_top(mbox, true);
+	lv_obj_align(mbox, NULL, LV_ALIGN_IN_TOP_LEFT, 0, 0);
+	lv_mbox_start_auto_close(mbox, 4000);
+
+	return LV_RES_OK;
 }
 
 static void _create_tab_debug(lv_theme_t *th, lv_obj_t *parent)
@@ -2229,8 +2333,17 @@ static void _create_tab_debug(lv_theme_t *th, lv_obj_t *parent)
 	lv_obj_t *lbl_fps_test = lv_label_create(btn_fps_test, NULL);
 	lv_label_set_static_text(lbl_fps_test, SYMBOL_DOT" FPS Test");
 	lv_obj_set_size(btn_fps_test, LV_DPI * 17 / 8, LV_DPI / 2);
-	lv_obj_align(btn_fps_test, lbl, LV_ALIGN_OUT_RIGHT_TOP, LV_DPI, 0);
+	// Keep it clear of the debug text, which is filled in after this button is created.
+	lv_obj_align(btn_fps_test, parent, LV_ALIGN_IN_TOP_RIGHT, -LV_DPI, LV_DPI / 3);
 	lv_btn_set_action(btn_fps_test, LV_BTN_ACTION_CLICK, _create_window_fps_test);
+
+	// Dump button.
+	lv_obj_t *btn_dump = lv_btn_create(parent, NULL);
+	lv_obj_t *lbl_dump = lv_label_create(btn_dump, NULL);
+	lv_label_set_static_text(lbl_dump, SYMBOL_SAVE" Dump");
+	lv_obj_set_size(btn_dump, LV_DPI * 17 / 8, LV_DPI / 2);
+	lv_obj_align(btn_dump, btn_fps_test, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 4);
+	lv_btn_set_action(btn_dump, LV_BTN_ACTION_CLICK, _dump_debug_info_action);
 
 	_update_debug_info(NULL);
 	lv_task_create(_update_debug_info, 500, LV_TASK_PRIO_LOW, NULL);
