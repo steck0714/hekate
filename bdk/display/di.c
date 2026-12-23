@@ -45,12 +45,33 @@
 // 0: 90Hz always on for the hardware enabled above.
 #define HZ90_REQUIRE_VOL_UP 1
 
+// PLLD DIVN used in fast mode (N = DIVN + 0.375, DIVP 1). 24 = 60Hz. Each step is ~+2.46Hz.
+// Use this to find the panel limit: 26 ~65Hz, 28 ~70Hz, 29 ~72Hz, 30 ~75Hz, 32 ~80Hz, 34 ~85Hz, 36 ~90Hz.
+#define HZ90_PLLD_DIVN 36
+
 // Button that selects 90Hz. BTN_VOL_UP (default) or BTN_VOL_DOWN.
 // Note: hekate itself uses VOL- at boot (0s bootwait skip), so VOL+ is the safer choice.
 #define HZ90_TOGGLE_BTN BTN_VOL_UP
 
 static bool _nx_aula      = false;
 static bool _hz90         = false;
+
+// Scales every byte field of a DSI timing register from the 60Hz clock to the fast-mode clock (rounded up).
+// Ratio = (DIVN + 0.375) / 24.375 = (DIVN * 8 + 3) / 195.
+static u32 _dsi_scale_timing(u32 val, u32 divn)
+{
+	u32 num = divn * 8 + 3;
+	u32 res = 0;
+	for (u32 i = 0; i < 4; i++)
+	{
+		u32 b = (val >> (i * 8)) & 0xFF;
+		b = (b * num + 194) / 195;
+		if (b > 0xFF)
+			b = 0xFF;
+		res |= b << (i * 8);
+	}
+	return res;
+}
 static u32  _panel_id     = 0;
 static u32  _panel_id_raw = 0;
 
@@ -579,19 +600,19 @@ void display_init()
 	// 90 Hz: DIVN 36, DIVP 1. VCO: ~1397 MHz, PLLD_OUT: ~698 MHz, PLLD_OUT0 (DSI-BCLK): ~349 MHz. (PCLK: ~116.4 MHz, ~89.5 Hz)
 	//        DIVN 18 / DIVP 0 gives the same output (~705 MHz), but its VCO of ~705 MHz is below the PLLD VCO minimum (750 MHz).
 	if (_hz90)
-		clock_enable_plld(1, 36, false, tegra_t210);
+		clock_enable_plld(1, HZ90_PLLD_DIVN, false, tegra_t210);
 	else
 		clock_enable_plld(1, 24, false, tegra_t210);
 
 	// Set HS PHY timing and finalize DSI packet sequence configuration.
 	reg_write_array((vu32 *)DSI_BASE, _di_dsi_seq_pkt_video_non_burst_no_eot_config, ARRAY_SIZE(_di_dsi_seq_pkt_video_non_burst_no_eot_config));
 
-	// 90Hz: Scale HS PHY timings by x1.5 to match the faster DSI clock.
+	// Fast mode: scale HS PHY timings to match the faster DSI clock.
 	if (_hz90)
 	{
-		DSI(DSI_PHY_TIMING_0) = 0x090B0905; // Was 0x06070603.
-		DSI(DSI_PHY_TIMING_1) = 0x060F1508; // Was 0x040A0E05.
-		DSI(DSI_PHY_TIMING_2) = 0x000502AB; // Was 0x00030172. (TCLKZERO 0x72 -> 0xAB)
+		DSI(DSI_PHY_TIMING_0) = _dsi_scale_timing(0x06070603, HZ90_PLLD_DIVN);
+		DSI(DSI_PHY_TIMING_1) = _dsi_scale_timing(0x040A0E05, HZ90_PLLD_DIVN);
+		DSI(DSI_PHY_TIMING_2) = _dsi_scale_timing(0x00030172, HZ90_PLLD_DIVN);
 	}
 
 	// Set 1-by-1 pixel/clock and pixel clock to BCLK / 3. 78 MHz for 60 Hz, ~117.6 MHz for 90 Hz refresh rate.

@@ -1431,6 +1431,39 @@ menu_t menu_top = { ment_top, "hekate v6.5.6", 0, 0 };
 
 extern void pivot_stack(u32 stack_top);
 
+// Writes display registers to SD without any user input, so modes that show no picture can be debugged.
+// Runs only when PLLD is not at the 60Hz DIVN (24). File: bootloader/debug/hzboot_divnXX.txt
+static void _dump_fast_display_regs()
+{
+	u32 base = CLOCK(CLK_RST_CONTROLLER_PLLD_BASE);
+	u32 divn = (base >> 11) & 0xFF;
+	if (divn == 24)
+		return;
+
+	char *buf = malloc(1024);
+	s_printf(buf,
+		"Panel ID 0x%04X  DIVN %d  LOCK %d\n"
+		"PLLD_BASE 0x%08X  PLLD_MISC 0x%08X\n"
+		"DC_INT_STATUS 0x%08X\n"
+		"DSI_CONTROL 0x%08X  HOST_CONTROL 0x%08X\n"
+		"PHY_TIMING 0x%08X 0x%08X 0x%08X\n"
+		"BTA_TIMING 0x%08X  TIMEOUT 0x%08X 0x%08X  TO_TALLY 0x%08X\n",
+		display_get_decoded_panel_id(), divn, (base >> 27) & 1,
+		base, CLOCK(CLK_RST_CONTROLLER_PLLD_MISC),
+		DISPLAY_A(DC_CMD_INT_STATUS),
+		DSI(DSI_CONTROL), DSI(DSI_HOST_CONTROL),
+		DSI(DSI_PHY_TIMING_0), DSI(DSI_PHY_TIMING_1), DSI(DSI_PHY_TIMING_2),
+		DSI(DSI_BTA_TIMING), DSI(DSI_TIMEOUT_0), DSI(DSI_TIMEOUT_1), DSI(DSI_TO_TALLY));
+
+	f_mkdir("bootloader");
+	f_mkdir("bootloader/debug");
+
+	char path[0x40];
+	s_printf(path, "bootloader/debug/hzboot_divn%d.txt", divn);
+	sd_save_to_file(buf, strlen(buf), path);
+	free(buf);
+}
+
 void ipl_main()
 {
 	// Override DRAM ID if needed.
@@ -1498,6 +1531,10 @@ skip_lp0_minerva_config:
 	// Initialize backlight PWM.
 	display_backlight_pwm_init();
 	//display_backlight_brightness(h_cfg.backlight, 1000);
+
+	// Save display registers if a non-60Hz mode is active.
+	if (!(h_cfg.errors & ERR_SD_BOOT_EN))
+		_dump_fast_display_regs();
 
 	// Show exceptions, HOS errors, library errors and L4T kernel panics.
 	_show_errors();

@@ -39,7 +39,7 @@ OBJS += bpmp ccplex clock di i2c irq timer \
 		hw_init
 
 # Utilities.
-OBJS += btn dirlist ianos ini util config
+OBJS += btn dirlist ianos ini util config sprintf
 
 # OS loaders.
 OBJS += l4t hos hos_config pkg1 pkg2 pkg3 pkg2_ini_kippatch secmon_exo
